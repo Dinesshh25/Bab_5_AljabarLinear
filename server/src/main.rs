@@ -7,7 +7,7 @@ use argon2::{
 use axum::{
     extract::State,
     http::{header, HeaderMap, HeaderValue, StatusCode},
-    routing::post,
+    routing::{get, post},
     Json, Router,
 };
 use rand_core::{OsRng, RngCore};
@@ -89,6 +89,14 @@ struct AuthRes {
 #[derive(Serialize)]
 struct ErrRes {
     error: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PlayerStateRes {
+    #[serde(flatten)]
+    save: PlayerSave,
+    vector_ids: Vec<u8>,
+    vectors: Vec<PlayerVector>,
 }
 
 #[derive(Deserialize)]
@@ -208,6 +216,8 @@ fn build_app(state: Arc<AppState>, public_dir: &Path) -> Router {
     Router::new()
         .route("/api/login", post(login_or_register))
         .route("/api/save", post(save_progress))
+        .route("/api/state", get(get_player_state))
+        .route("/api/vectors", get(get_player_vectors))
         .nest_service("/", ServeDir::new(public_dir))
         .with_state(state)
 }
@@ -248,6 +258,52 @@ fn session_token(headers: &HeaderMap) -> Option<&str> {
         .flat_map(|cookies| cookies.split(';'))
         .filter_map(|cookie| cookie.trim().split_once('='))
         .find_map(|(name, value)| (name == SESSION_COOKIE).then_some(value))
+}
+
+fn require_user_id(state: &AppState, headers: &HeaderMap) -> Result<i64, ApiError> {
+    let sessions = lock(&state.sessions)?;
+    session_token(headers)
+        .and_then(|token| sessions.get(token))
+        .filter(|session| session.expires_at > Instant::now())
+        .map(|session| session.user_id)
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::UNAUTHORIZED,
+                "Sesi berakhir. Silakan login kembali.",
+            )
+        })
+}
+
+fn load_player_save(conn: &Connection, user_id: i64) -> rusqlite::Result<Option<PlayerSave>> {
+    conn.query_row(
+        "SELECT pos_x, pos_y, bridge_open, map_id FROM player_saves WHERE user_id = ?1",
+        [user_id],
+        |row| {
+            Ok(PlayerSave {
+                user_id,
+                pos_x: row.get(0)?,
+                pos_y: row.get(1)?,
+                bridge_open: row.get(2)?,
+                map_id: row.get(3)?,
+            })
+        },
+    )
+    .optional()
+}
+
+fn load_player_vectors(conn: &Connection, user_id: i64) -> rusqlite::Result<Vec<PlayerVector>> {
+    let mut stmt = conn.prepare(
+        "SELECT item_id, label, x, y FROM player_vectors WHERE user_id = ?1 ORDER BY item_id",
+    )?;
+    let rows = stmt.query_map([user_id], |row| {
+        Ok(PlayerVector {
+            item_id: row.get(0)?,
+            label: row.get(1)?,
+            x: row.get(2)?,
+            y: row.get(3)?,
+        })
+    })?;
+    rows.collect()
 }
 
 fn find_user(conn: &Connection, username: &str) -> rusqlite::Result<Option<(i64, String)>> {
@@ -297,27 +353,17 @@ fn authenticate(db: &Mutex<Connection>, req: AuthReq) -> Result<AuthRes, ApiErro
         [user_id],
     )
     .map_err(internal_error)?;
-    let (pos_x, pos_y, bridge_open, map_id) = conn
-        .query_row(
-            "SELECT pos_x, pos_y, bridge_open, map_id FROM player_saves WHERE user_id = ?1",
-            [user_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .map_err(internal_error)?;
-    let mut stmt = conn
-        .prepare("SELECT item_id FROM player_vectors WHERE user_id = ?1 ORDER BY item_id")
-        .map_err(internal_error)?;
-    let vector_ids = stmt
-        .query_map([user_id], |row| row.get(0))
+    let save = load_player_save(&conn, user_id)
         .map_err(internal_error)?
-        .collect::<rusqlite::Result<Vec<u8>>>()
-        .map_err(internal_error)?;
+        .ok_or_else(|| internal_error("Progres awal pemain tidak ditemukan"))?;
+    let vectors = load_player_vectors(&conn, user_id).map_err(internal_error)?;
+    let vector_ids = vectors.iter().map(|v| v.item_id).collect();
     Ok(AuthRes {
-        user_id,
-        pos_x,
-        pos_y,
-        map_id,
-        bridge_open,
+        user_id: save.user_id,
+        pos_x: save.pos_x,
+        pos_y: save.pos_y,
+        map_id: save.map_id,
+        bridge_open: save.bridge_open,
         vector_ids,
     })
 }
@@ -378,24 +424,45 @@ async fn login_or_register(
     Ok((response_headers, Json(response)))
 }
 
+async fn get_player_state(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<PlayerStateRes>, ApiError> {
+    let user_id = require_user_id(&state, &headers)?;
+    let conn = lock(&state.db)?;
+    let save = load_player_save(&conn, user_id)
+        .map_err(internal_error)?
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::NOT_FOUND,
+                "Progres tersimpan untuk akun ini tidak ditemukan.",
+            )
+        })?;
+    let vectors = load_player_vectors(&conn, user_id).map_err(internal_error)?;
+    let vector_ids = vectors.iter().map(|v| v.item_id).collect();
+    Ok(Json(PlayerStateRes {
+        save,
+        vector_ids,
+        vectors,
+    }))
+}
+
+async fn get_player_vectors(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<PlayerVector>>, ApiError> {
+    let user_id = require_user_id(&state, &headers)?;
+    let conn = lock(&state.db)?;
+    let vectors = load_player_vectors(&conn, user_id).map_err(internal_error)?;
+    Ok(Json(vectors))
+}
+
 async fn save_progress(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(req): Json<SaveReq>,
 ) -> Result<&'static str, ApiError> {
-    let user_id = {
-        let sessions = lock(&state.sessions)?;
-        session_token(&headers)
-            .and_then(|token| sessions.get(token))
-            .filter(|session| session.expires_at > Instant::now())
-            .map(|session| session.user_id)
-            .ok_or_else(|| {
-                api_error(
-                    StatusCode::UNAUTHORIZED,
-                    "Sesi berakhir. Silakan login kembali.",
-                )
-            })?
-    };
+    let user_id = require_user_id(&state, &headers)?;
     let mut conn = lock(&state.db)?;
     let tx = conn.transaction().map_err(internal_error)?;
     let valid_position = (0.0..(MAP_COLUMNS * 16) as f32).contains(&req.pos_x)
