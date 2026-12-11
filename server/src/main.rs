@@ -45,6 +45,31 @@ struct Session {
     expires_at: Instant,
 }
 
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+struct UserRecord {
+    id: i64,
+    username: String,
+    password_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PlayerSave {
+    user_id: i64,
+    pos_x: f32,
+    pos_y: f32,
+    map_id: String,
+    bridge_open: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct PlayerVector {
+    item_id: u8,
+    label: String,
+    x: f32,
+    y: f32,
+}
+
 #[derive(Deserialize)]
 struct AuthReq {
     username: String,
@@ -172,23 +197,33 @@ fn migrate_schema(conn: &mut Connection) -> rusqlite::Result<()> {
     tx.commit()
 }
 
+fn setup_connection(conn: &mut Connection) -> Result<(), Box<dyn std::error::Error>> {
+    conn.busy_timeout(Duration::from_secs(5))?;
+    migrate_schema(conn)?;
+    migrate_passwords(conn)?;
+    Ok(())
+}
+
+fn build_app(state: Arc<AppState>, public_dir: &Path) -> Router {
+    Router::new()
+        .route("/api/login", post(login_or_register))
+        .route("/api/save", post(save_progress))
+        .nest_service("/", ServeDir::new(public_dir))
+        .with_state(state)
+}
+
 #[tokio::main]
 async fn main() {
     let (db_path, public_dir) = resolve_paths();
     let mut conn = Connection::open(&db_path).expect("Gagal membuka game.db");
-    migrate_schema(&mut conn).expect("Gagal menjalankan migrasi SQLite");
-    migrate_passwords(&mut conn).expect("Gagal menjalankan migrasi kata sandi");
+    setup_connection(&mut conn).expect("Gagal menyiapkan database SQLite");
 
     let state = Arc::new(AppState {
         db: Mutex::new(conn),
         sessions: Mutex::new(HashMap::new()),
         auth_slots: Semaphore::new(2),
     });
-    let app = Router::new()
-        .route("/api/login", post(login_or_register))
-        .route("/api/save", post(save_progress))
-        .nest_service("/", ServeDir::new(&public_dir))
-        .with_state(state);
+    let app = build_app(state, &public_dir);
 
     let port = std::env::var("VECTOR_VALLEY_PORT").map_or(3000, |value| {
         value
