@@ -1,12 +1,14 @@
-CREATE TABLE player_vectors (
+CREATE TABLE IF NOT EXISTS player_vectors (
     id INTEGER PRIMARY KEY,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    item_id INTEGER NOT NULL,
+    item_id INTEGER NOT NULL CHECK (item_id >= 0),
     label TEXT NOT NULL,
     x REAL NOT NULL,
     y REAL NOT NULL,
     UNIQUE (user_id, item_id)
 );
+
+CREATE INDEX IF NOT EXISTS idx_player_vectors_user_id ON player_vectors(user_id);
 
 ALTER TABLE player_saves
 ADD COLUMN bridge_open INTEGER NOT NULL DEFAULT 0 CHECK (bridge_open IN (0, 1));
