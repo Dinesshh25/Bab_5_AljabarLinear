@@ -86,7 +86,7 @@ struct AuthRes {
     vector_ids: Vec<u8>,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 struct ErrRes {
     error: String,
 }
@@ -457,15 +457,10 @@ async fn get_player_vectors(
     Ok(Json(vectors))
 }
 
-async fn save_progress(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Json(req): Json<SaveReq>,
-) -> Result<&'static str, ApiError> {
-    let user_id = require_user_id(&state, &headers)?;
-    let mut conn = lock(&state.db)?;
-    let tx = conn.transaction().map_err(internal_error)?;
-    let valid_position = (0.0..(MAP_COLUMNS * 16) as f32).contains(&req.pos_x)
+fn validate_save_request(req: &SaveReq) -> Result<(), ApiError> {
+    let valid_position = req.pos_x.is_finite()
+        && req.pos_y.is_finite()
+        && (0.0..(MAP_COLUMNS * 16) as f32).contains(&req.pos_x)
         && (0.0..(MAP_ROWS * 16) as f32).contains(&req.pos_y);
     if !valid_position || req.map_id.as_deref().is_some_and(|id| id != MAP_ID) {
         return Err(api_error(
@@ -473,6 +468,26 @@ async fn save_progress(
             "Lantai atau posisi tidak valid.",
         ));
     }
+    for &id in &req.vector_ids {
+        if VECTOR_ITEMS.get(usize::from(id)).is_none() {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "ID item vektor tidak dikenal.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn save_progress(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<SaveReq>,
+) -> Result<&'static str, ApiError> {
+    let user_id = require_user_id(&state, &headers)?;
+    validate_save_request(&req)?;
+    let mut conn = lock(&state.db)?;
+    let tx = conn.transaction().map_err(internal_error)?;
     let affected = tx
         .execute(
             "UPDATE player_saves
@@ -505,4 +520,142 @@ async fn save_progress(
     }
     tx.commit().map_err(internal_error)?;
     Ok("OK")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_state() -> Arc<AppState> {
+        let mut conn = Connection::open_in_memory().expect("open in-memory db");
+        setup_connection(&mut conn).expect("run migrations");
+        Arc::new(AppState {
+            db: Mutex::new(conn),
+            sessions: Mutex::new(HashMap::new()),
+            auth_slots: Semaphore::new(2),
+        })
+    }
+
+    fn cookie_header_from(headers: &HeaderMap) -> HeaderMap {
+        let set_cookie = headers
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("missing set-cookie");
+        let pair = set_cookie.split(';').next().expect("cookie pair");
+        let mut req_headers = HeaderMap::new();
+        req_headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(pair).expect("valid cookie"),
+        );
+        req_headers
+    }
+
+    #[tokio::test]
+    async fn login_save_and_query_state_roundtrip() {
+        let state = test_state();
+        let (resp_headers, Json(auth)) = login_or_register(
+            State(Arc::clone(&state)),
+            HeaderMap::new(),
+            Json(AuthReq {
+                username: "uji-alifah".to_string(),
+                password: "Password-123!".to_string(),
+            }),
+        )
+        .await
+        .expect("login succeeds");
+        assert_eq!(auth.map_id, MAP_ID);
+        assert!(!auth.bridge_open);
+        assert!(auth.vector_ids.is_empty());
+
+        let cookie_headers = cookie_header_from(&resp_headers);
+        let res = save_progress(
+            State(Arc::clone(&state)),
+            cookie_headers.clone(),
+            Json(SaveReq {
+                pos_x: 224.0,
+                pos_y: 112.0,
+                map_id: Some(MAP_ID.to_string()),
+                bridge_open: true,
+                vector_ids: vec![0, 2, 3, 2],
+            }),
+        )
+        .await
+        .expect("save succeeds");
+        assert_eq!(res, "OK");
+
+        let Json(player_state) = get_player_state(State(Arc::clone(&state)), cookie_headers.clone())
+            .await
+            .expect("get_player_state succeeds");
+        assert_eq!(player_state.save.pos_x, 224.0);
+        assert!(player_state.save.bridge_open);
+        assert_eq!(player_state.vector_ids, vec![0, 2, 3]);
+
+        let Json(vectors) = get_player_vectors(State(state), cookie_headers)
+            .await
+            .expect("get_player_vectors succeeds");
+        assert_eq!(vectors.len(), 3);
+        assert_eq!(vectors[0].label, "A");
+        assert_eq!(vectors[2].label, "D");
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_payloads_and_unauthorized_requests() {
+        let state = test_state();
+        let err = save_progress(
+            State(Arc::clone(&state)),
+            HeaderMap::new(),
+            Json(SaveReq {
+                pos_x: 32.0,
+                pos_y: 112.0,
+                map_id: None,
+                bridge_open: false,
+                vector_ids: vec![],
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::UNAUTHORIZED);
+
+        let (resp_headers, _) = login_or_register(
+            State(Arc::clone(&state)),
+            HeaderMap::new(),
+            Json(AuthReq {
+                username: "uji-validasi".to_string(),
+                password: "Password-123!".to_string(),
+            }),
+        )
+        .await
+        .expect("login succeeds");
+        let cookie_headers = cookie_header_from(&resp_headers);
+
+        let bad_vec = save_progress(
+            State(Arc::clone(&state)),
+            cookie_headers.clone(),
+            Json(SaveReq {
+                pos_x: 32.0,
+                pos_y: 112.0,
+                map_id: Some(MAP_ID.to_string()),
+                bridge_open: false,
+                vector_ids: vec![99],
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(bad_vec.0, StatusCode::BAD_REQUEST);
+
+        let bad_pos = save_progress(
+            State(state),
+            cookie_headers,
+            Json(SaveReq {
+                pos_x: -5.0,
+                pos_y: 112.0,
+                map_id: Some(MAP_ID.to_string()),
+                bridge_open: false,
+                vector_ids: vec![],
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(bad_pos.0, StatusCode::BAD_REQUEST);
+    }
 }
