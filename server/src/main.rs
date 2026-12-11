@@ -7,7 +7,7 @@ use argon2::{
 use axum::{
     extract::State,
     http::{header, HeaderMap, HeaderValue, StatusCode},
-    routing::post,
+    routing::{get, post},
     Json, Router,
 };
 use rand_core::{OsRng, RngCore};
@@ -45,6 +45,31 @@ struct Session {
     expires_at: Instant,
 }
 
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+struct UserRecord {
+    id: i64,
+    username: String,
+    password_hash: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PlayerSave {
+    user_id: i64,
+    pos_x: f32,
+    pos_y: f32,
+    map_id: String,
+    bridge_open: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct PlayerVector {
+    item_id: u8,
+    label: String,
+    x: f32,
+    y: f32,
+}
+
 #[derive(Deserialize)]
 struct AuthReq {
     username: String,
@@ -61,9 +86,17 @@ struct AuthRes {
     vector_ids: Vec<u8>,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 struct ErrRes {
     error: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PlayerStateRes {
+    #[serde(flatten)]
+    save: PlayerSave,
+    vector_ids: Vec<u8>,
+    vectors: Vec<PlayerVector>,
 }
 
 #[derive(Deserialize)]
@@ -172,23 +205,35 @@ fn migrate_schema(conn: &mut Connection) -> rusqlite::Result<()> {
     tx.commit()
 }
 
+fn setup_connection(conn: &mut Connection) -> Result<(), Box<dyn std::error::Error>> {
+    conn.busy_timeout(Duration::from_secs(5))?;
+    migrate_schema(conn)?;
+    migrate_passwords(conn)?;
+    Ok(())
+}
+
+fn build_app(state: Arc<AppState>, public_dir: &Path) -> Router {
+    Router::new()
+        .route("/api/login", post(login_or_register))
+        .route("/api/save", post(save_progress))
+        .route("/api/state", get(get_player_state))
+        .route("/api/vectors", get(get_player_vectors))
+        .nest_service("/", ServeDir::new(public_dir))
+        .with_state(state)
+}
+
 #[tokio::main]
 async fn main() {
     let (db_path, public_dir) = resolve_paths();
     let mut conn = Connection::open(&db_path).expect("Gagal membuka game.db");
-    migrate_schema(&mut conn).expect("Gagal menjalankan migrasi SQLite");
-    migrate_passwords(&mut conn).expect("Gagal menjalankan migrasi kata sandi");
+    setup_connection(&mut conn).expect("Gagal menyiapkan database SQLite");
 
     let state = Arc::new(AppState {
         db: Mutex::new(conn),
         sessions: Mutex::new(HashMap::new()),
         auth_slots: Semaphore::new(2),
     });
-    let app = Router::new()
-        .route("/api/login", post(login_or_register))
-        .route("/api/save", post(save_progress))
-        .nest_service("/", ServeDir::new(&public_dir))
-        .with_state(state);
+    let app = build_app(state, &public_dir);
 
     let port = std::env::var("VECTOR_VALLEY_PORT").map_or(3000, |value| {
         value
@@ -213,6 +258,52 @@ fn session_token(headers: &HeaderMap) -> Option<&str> {
         .flat_map(|cookies| cookies.split(';'))
         .filter_map(|cookie| cookie.trim().split_once('='))
         .find_map(|(name, value)| (name == SESSION_COOKIE).then_some(value))
+}
+
+fn require_user_id(state: &AppState, headers: &HeaderMap) -> Result<i64, ApiError> {
+    let sessions = lock(&state.sessions)?;
+    session_token(headers)
+        .and_then(|token| sessions.get(token))
+        .filter(|session| session.expires_at > Instant::now())
+        .map(|session| session.user_id)
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::UNAUTHORIZED,
+                "Sesi berakhir. Silakan login kembali.",
+            )
+        })
+}
+
+fn load_player_save(conn: &Connection, user_id: i64) -> rusqlite::Result<Option<PlayerSave>> {
+    conn.query_row(
+        "SELECT pos_x, pos_y, bridge_open, map_id FROM player_saves WHERE user_id = ?1",
+        [user_id],
+        |row| {
+            Ok(PlayerSave {
+                user_id,
+                pos_x: row.get(0)?,
+                pos_y: row.get(1)?,
+                bridge_open: row.get(2)?,
+                map_id: row.get(3)?,
+            })
+        },
+    )
+    .optional()
+}
+
+fn load_player_vectors(conn: &Connection, user_id: i64) -> rusqlite::Result<Vec<PlayerVector>> {
+    let mut stmt = conn.prepare(
+        "SELECT item_id, label, x, y FROM player_vectors WHERE user_id = ?1 ORDER BY item_id",
+    )?;
+    let rows = stmt.query_map([user_id], |row| {
+        Ok(PlayerVector {
+            item_id: row.get(0)?,
+            label: row.get(1)?,
+            x: row.get(2)?,
+            y: row.get(3)?,
+        })
+    })?;
+    rows.collect()
 }
 
 fn find_user(conn: &Connection, username: &str) -> rusqlite::Result<Option<(i64, String)>> {
@@ -262,27 +353,17 @@ fn authenticate(db: &Mutex<Connection>, req: AuthReq) -> Result<AuthRes, ApiErro
         [user_id],
     )
     .map_err(internal_error)?;
-    let (pos_x, pos_y, bridge_open, map_id) = conn
-        .query_row(
-            "SELECT pos_x, pos_y, bridge_open, map_id FROM player_saves WHERE user_id = ?1",
-            [user_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .map_err(internal_error)?;
-    let mut stmt = conn
-        .prepare("SELECT item_id FROM player_vectors WHERE user_id = ?1 ORDER BY item_id")
-        .map_err(internal_error)?;
-    let vector_ids = stmt
-        .query_map([user_id], |row| row.get(0))
+    let save = load_player_save(&conn, user_id)
         .map_err(internal_error)?
-        .collect::<rusqlite::Result<Vec<u8>>>()
-        .map_err(internal_error)?;
+        .ok_or_else(|| internal_error("Progres awal pemain tidak ditemukan"))?;
+    let vectors = load_player_vectors(&conn, user_id).map_err(internal_error)?;
+    let vector_ids = vectors.iter().map(|v| v.item_id).collect();
     Ok(AuthRes {
-        user_id,
-        pos_x,
-        pos_y,
-        map_id,
-        bridge_open,
+        user_id: save.user_id,
+        pos_x: save.pos_x,
+        pos_y: save.pos_y,
+        map_id: save.map_id,
+        bridge_open: save.bridge_open,
         vector_ids,
     })
 }
@@ -343,27 +424,43 @@ async fn login_or_register(
     Ok((response_headers, Json(response)))
 }
 
-async fn save_progress(
+async fn get_player_state(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(req): Json<SaveReq>,
-) -> Result<&'static str, ApiError> {
-    let user_id = {
-        let sessions = lock(&state.sessions)?;
-        session_token(&headers)
-            .and_then(|token| sessions.get(token))
-            .filter(|session| session.expires_at > Instant::now())
-            .map(|session| session.user_id)
-            .ok_or_else(|| {
-                api_error(
-                    StatusCode::UNAUTHORIZED,
-                    "Sesi berakhir. Silakan login kembali.",
-                )
-            })?
-    };
-    let mut conn = lock(&state.db)?;
-    let tx = conn.transaction().map_err(internal_error)?;
-    let valid_position = (0.0..(MAP_COLUMNS * 16) as f32).contains(&req.pos_x)
+) -> Result<Json<PlayerStateRes>, ApiError> {
+    let user_id = require_user_id(&state, &headers)?;
+    let conn = lock(&state.db)?;
+    let save = load_player_save(&conn, user_id)
+        .map_err(internal_error)?
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::NOT_FOUND,
+                "Progres tersimpan untuk akun ini tidak ditemukan.",
+            )
+        })?;
+    let vectors = load_player_vectors(&conn, user_id).map_err(internal_error)?;
+    let vector_ids = vectors.iter().map(|v| v.item_id).collect();
+    Ok(Json(PlayerStateRes {
+        save,
+        vector_ids,
+        vectors,
+    }))
+}
+
+async fn get_player_vectors(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<PlayerVector>>, ApiError> {
+    let user_id = require_user_id(&state, &headers)?;
+    let conn = lock(&state.db)?;
+    let vectors = load_player_vectors(&conn, user_id).map_err(internal_error)?;
+    Ok(Json(vectors))
+}
+
+fn validate_save_request(req: &SaveReq) -> Result<(), ApiError> {
+    let valid_position = req.pos_x.is_finite()
+        && req.pos_y.is_finite()
+        && (0.0..(MAP_COLUMNS * 16) as f32).contains(&req.pos_x)
         && (0.0..(MAP_ROWS * 16) as f32).contains(&req.pos_y);
     if !valid_position || req.map_id.as_deref().is_some_and(|id| id != MAP_ID) {
         return Err(api_error(
@@ -371,6 +468,26 @@ async fn save_progress(
             "Lantai atau posisi tidak valid.",
         ));
     }
+    for &id in &req.vector_ids {
+        if VECTOR_ITEMS.get(usize::from(id)).is_none() {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "ID item vektor tidak dikenal.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn save_progress(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<SaveReq>,
+) -> Result<&'static str, ApiError> {
+    let user_id = require_user_id(&state, &headers)?;
+    validate_save_request(&req)?;
+    let mut conn = lock(&state.db)?;
+    let tx = conn.transaction().map_err(internal_error)?;
     let affected = tx
         .execute(
             "UPDATE player_saves
@@ -403,4 +520,142 @@ async fn save_progress(
     }
     tx.commit().map_err(internal_error)?;
     Ok("OK")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_state() -> Arc<AppState> {
+        let mut conn = Connection::open_in_memory().expect("open in-memory db");
+        setup_connection(&mut conn).expect("run migrations");
+        Arc::new(AppState {
+            db: Mutex::new(conn),
+            sessions: Mutex::new(HashMap::new()),
+            auth_slots: Semaphore::new(2),
+        })
+    }
+
+    fn cookie_header_from(headers: &HeaderMap) -> HeaderMap {
+        let set_cookie = headers
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("missing set-cookie");
+        let pair = set_cookie.split(';').next().expect("cookie pair");
+        let mut req_headers = HeaderMap::new();
+        req_headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(pair).expect("valid cookie"),
+        );
+        req_headers
+    }
+
+    #[tokio::test]
+    async fn login_save_and_query_state_roundtrip() {
+        let state = test_state();
+        let (resp_headers, Json(auth)) = login_or_register(
+            State(Arc::clone(&state)),
+            HeaderMap::new(),
+            Json(AuthReq {
+                username: "uji-alifah".to_string(),
+                password: "Password-123!".to_string(),
+            }),
+        )
+        .await
+        .expect("login succeeds");
+        assert_eq!(auth.map_id, MAP_ID);
+        assert!(!auth.bridge_open);
+        assert!(auth.vector_ids.is_empty());
+
+        let cookie_headers = cookie_header_from(&resp_headers);
+        let res = save_progress(
+            State(Arc::clone(&state)),
+            cookie_headers.clone(),
+            Json(SaveReq {
+                pos_x: 224.0,
+                pos_y: 112.0,
+                map_id: Some(MAP_ID.to_string()),
+                bridge_open: true,
+                vector_ids: vec![0, 2, 3, 2],
+            }),
+        )
+        .await
+        .expect("save succeeds");
+        assert_eq!(res, "OK");
+
+        let Json(player_state) = get_player_state(State(Arc::clone(&state)), cookie_headers.clone())
+            .await
+            .expect("get_player_state succeeds");
+        assert_eq!(player_state.save.pos_x, 224.0);
+        assert!(player_state.save.bridge_open);
+        assert_eq!(player_state.vector_ids, vec![0, 2, 3]);
+
+        let Json(vectors) = get_player_vectors(State(state), cookie_headers)
+            .await
+            .expect("get_player_vectors succeeds");
+        assert_eq!(vectors.len(), 3);
+        assert_eq!(vectors[0].label, "A");
+        assert_eq!(vectors[2].label, "D");
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_payloads_and_unauthorized_requests() {
+        let state = test_state();
+        let err = save_progress(
+            State(Arc::clone(&state)),
+            HeaderMap::new(),
+            Json(SaveReq {
+                pos_x: 32.0,
+                pos_y: 112.0,
+                map_id: None,
+                bridge_open: false,
+                vector_ids: vec![],
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::UNAUTHORIZED);
+
+        let (resp_headers, _) = login_or_register(
+            State(Arc::clone(&state)),
+            HeaderMap::new(),
+            Json(AuthReq {
+                username: "uji-validasi".to_string(),
+                password: "Password-123!".to_string(),
+            }),
+        )
+        .await
+        .expect("login succeeds");
+        let cookie_headers = cookie_header_from(&resp_headers);
+
+        let bad_vec = save_progress(
+            State(Arc::clone(&state)),
+            cookie_headers.clone(),
+            Json(SaveReq {
+                pos_x: 32.0,
+                pos_y: 112.0,
+                map_id: Some(MAP_ID.to_string()),
+                bridge_open: false,
+                vector_ids: vec![99],
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(bad_vec.0, StatusCode::BAD_REQUEST);
+
+        let bad_pos = save_progress(
+            State(state),
+            cookie_headers,
+            Json(SaveReq {
+                pos_x: -5.0,
+                pos_y: 112.0,
+                map_id: Some(MAP_ID.to_string()),
+                bridge_open: false,
+                vector_ids: vec![],
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(bad_pos.0, StatusCode::BAD_REQUEST);
+    }
 }

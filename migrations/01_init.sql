@@ -10,5 +10,5 @@ CREATE TABLE IF NOT EXISTS player_saves (
     pos_y REAL NOT NULL DEFAULT 112.0,
     map_id TEXT NOT NULL DEFAULT 'vector_bridge',
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (user_id) REFERENCES users(id)
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
